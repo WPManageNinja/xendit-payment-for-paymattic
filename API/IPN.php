@@ -89,6 +89,8 @@ class IPN
         }
     }
 
+    const FINAL_SUBSCRIPTION_STATUSES = ['completed', 'cancelled'];
+
     private function handleRecurringPlanActivated($plan)
     {
         // plan id is the vendor subscription id
@@ -131,13 +133,17 @@ class IPN
 
         $status = strtolower($plan->status ?? 'active');
 
-        $updateData = [
+        $subscriptionModel->update([
             'vendor_subscriptipn_id' => $vendorSubscriptionId,
-            'status' => $status,
             'vendor_response' => maybe_serialize($plan)
-        ];
+        ]);
 
-        $subscriptionModel->update($updateData);
+        $initialTransaction = Transaction::where('subscription_id', $subscriptionModel->id)
+            ->where('payment_method', 'xendit')
+            ->first();
+
+        // The activation event can arrive after the last cycle and must not reopen the subscription.
+        $this->activateSubscription($subscriptionModel->id, $this->isTimedOut($initialTransaction), $status);
 
         exit(200);
 
@@ -154,7 +160,8 @@ class IPN
 
         $subscriptionModel = Subscription::where('vendor_subscriptipn_id', $vendorSubscriptionId)->first();
 
-        if (!$subscriptionModel || $subscriptionModel->status == 'cancelled') {
+        // Xendit also deactivates a plan after its last cycle; that is a completion, not a cancellation.
+        if (!$subscriptionModel || in_array($subscriptionModel->status, self::FINAL_SUBSCRIPTION_STATUSES, true)) {
             return;
         }
 
@@ -162,6 +169,20 @@ class IPN
         if ($status == 'inactive') {
             $status = 'cancelled';
         }
+
+        // Conditional update, so a last cycle handled at the same moment stays completed.
+        $isDeactivated = Subscription::where('id', $subscriptionModel->id)
+            ->whereNotIn('status', self::FINAL_SUBSCRIPTION_STATUSES)
+            ->update([
+                'status' => $status,
+                'updated_at' => current_time('mysql')
+            ]);
+
+        if (!$isDeactivated) {
+            return;
+        }
+
+        $subscriptionModel->status = $status;
 
         $submissionModel = new Submission();
         $submission = $submissionModel->getSubmission($subscriptionModel->submission_id);
@@ -174,10 +195,8 @@ class IPN
             'content' => sprintf(__('Subscription Cancelled with Subscription ID: %s', 'xendit-payment-for-paymattic'), json_encode($plan) .'', $subscriptionModel->submission_id)
         ));
 
-        $subscriptionModel->update(['status' => $status]);
-
         do_action('wppayform/subscription_payment_canceled', $submission, $subscriptionModel, $submission->form_id, $plan);
-        do_action('wppayform/subscription_payment_canceled_authorizedotnet', $submission, $subscriptionModel, $submission->form_id, $plan);
+        do_action('wppayform/subscription_payment_canceled_xendit', $submission, $subscriptionModel, $submission->form_id, $plan);
 
         exit(200);
     }
@@ -252,21 +271,18 @@ class IPN
             return;
         }
 
-        $amount = $recurringCharge->amount ?? 0;
-        
-        $status = strtolower($recurringCharge->status ?? 'SUCCEEDED');
+        // Xendit reports major units; Paymattic stores every currency multiplied by 100.
+        $amount = (int) round(($recurringCharge->amount ?? 0) * 100);
+        $cycleNumber = absint($recurringCharge->cycle_number ?? 0);
 
-        if ($status == 'succeeded') {
-            $status = 'paid';
-        }
-        $cycleNumber = $recurringCharge->cycle_number ?? null;
-        if ($cycleNumber == 1) {
+        if ($cycleNumber === 1) {
             $transactionModel = new Transaction();
             $transaction = $transactionModel->where('submission_id', $submissionModel->id)
                 ->where('payment_method', 'xendit')
                 ->where('subscription_id', $subscriptionModel->id)
                 ->first();
-         
+            $isTimedOut = $this->isTimedOut($transaction);
+
             if ($transaction) {
                 // update the transaction status to paid
                 $transaction->update([
@@ -275,19 +291,23 @@ class IPN
                     'payment_total' => $amount,
                     'updated_at' => current_time('mysql')
                 ]);
-                // update the bill count
+                // Later cycles can be recorded before a delayed first one, so count the saved payments.
+                $subscriptionTransaction = new SubscriptionTransaction();
                 $subscriptionModel->updateSubscription($subscriptionModel->id, [
-                    'status' => 'active',
-                    'bill_count' => 1,
-                    'updated_at' => current_time('mysql')
+                    'bill_count' => $subscriptionTransaction->getPaymentCounts($subscriptionModel->id),
+                    'payment_total' => $subscriptionTransaction->getPaymentTotal($subscriptionModel->id)
                 ]);
+                $this->activateSubscription($subscriptionModel->id, $isTimedOut);
 
                 // update submission to paid if not already
+                // payment_total stays untouched: it holds one-time items only, and Paymattic
+                // adds the subscription total to it in entries and reports.
                 $submissionModel->update([
-                    'payment_total' => $amount,
                     'payment_status' => 'paid',
                     'updated_at' => current_time('mysql')
                 ]);
+
+                $this->maybeCompleteSubscription($subscriptionModel->id, $submissionModel, $cycleNumber);
 
                 // New Payment Made so we have to fire some events here
                 // also trigger submission paid event
@@ -301,51 +321,99 @@ class IPN
 
         } else {
             $subscriptionTransaction = new SubscriptionTransaction();
-            $paymentMode = $submissionModel->payment_mode ?: 'test';
-            $transactionId = $subscriptionTransaction->maybeInsertCharge([
-                'form_id' => $submissionModel->form_id,
-                'user_id' => $submissionModel->user_id,
-                'submission_id' => $submissionModel->id,
-                'subscription_id' => $submissionModel->id,
-                'transaction_type' => 'subscription',
-                'payment_method' => 'xendit',
-                'charge_id' => $vendorChargeId,
-                'payment_total' => $amount * 100,
-                'status' => 'paid',
-                'currency' => $submissionModel->currency,
-                'payment_mode' => $paymentMode,
-                'payment_note' => sanitize_text_field('subscription payment synced from upstream'),
-                'created_at' => current_time('mysql'), // current_time('mysql'),
+            $isRecorded = (bool) Transaction::where('submission_id', $submissionModel->id)
+                ->where('payment_method', 'xendit')
+                ->where('charge_id', $vendorChargeId)
+                ->first();
+
+            // maybeInsertCharge() overwrites an existing row, so a redelivered cycle would undo a refund.
+            if (!$isRecorded) {
+                $transactionId = $subscriptionTransaction->maybeInsertCharge([
+                    'form_id' => $submissionModel->form_id,
+                    'user_id' => $submissionModel->user_id,
+                    'submission_id' => $submissionModel->id,
+                    'subscription_id' => $subscriptionModel->id,
+                    'transaction_type' => 'subscription',
+                    'payment_method' => 'xendit',
+                    'charge_id' => $vendorChargeId,
+                    'payment_total' => $amount,
+                    'status' => 'paid',
+                    'currency' => $submissionModel->currency,
+                    'payment_mode' => $submissionModel->payment_mode ?: 'test',
+                    'payment_note' => sanitize_text_field('subscription payment synced from upstream'),
+                    'created_at' => current_time('mysql'),
+                    'updated_at' => current_time('mysql')
+                ]);
+
+                $this->activateSubscription($subscriptionModel->id);
+            }
+
+            $this->maybeCompleteSubscription($subscriptionModel->id, $submissionModel, $cycleNumber);
+
+            if (!$isRecorded) {
+                $transaction = $subscriptionTransaction->getTransaction($transactionId);
+                do_action('wppayform/subscription_payment_received', $submissionModel, $transaction, $submissionModel->form_id, $subscriptionModel);
+                do_action('wppayform/subscription_payment_received_xendit', $submissionModel, $transaction, $submissionModel->form_id, $subscriptionModel);
+            }
+        }
+    }
+
+    /**
+     * Paymattic's pending-payment timeout fails the first transaction and cancels the
+     * subscription locally, while the plan can still start at Xendit.
+     */
+    private function isTimedOut($initialTransaction)
+    {
+        return $initialTransaction && 'failed' === $initialTransaction->status;
+    }
+
+    /**
+     * Late events must not reopen a finished subscription, except one that only timed out locally.
+     */
+    private function activateSubscription($subscriptionId, $isTimedOut = false, $status = 'active')
+    {
+        Subscription::where('id', $subscriptionId)
+            ->whereNotIn('status', $isTimedOut ? ['completed'] : self::FINAL_SUBSCRIPTION_STATUSES)
+            ->update([
+                'status' => $status,
+                'updated_at' => current_time('mysql')
+            ]);
+    }
+
+    private function maybeCompleteSubscription($subscriptionId, $submission, $cycleNumber)
+    {
+        $subscriptionModel = new Subscription();
+        $subscription = $subscriptionModel->getSubscription($subscriptionId);
+        $billTimes = absint($subscription->bill_times);
+
+        // The cycle number still ends the subscription when an earlier cycle's webhook was missed.
+        if (!$billTimes || max($cycleNumber, absint($subscription->bill_count)) < $billTimes) {
+            return;
+        }
+
+        // Conditional update, so a repeated last cycle cannot fire the completion events twice.
+        $isCompleted = Subscription::where('id', $subscriptionId)
+            ->whereNotIn('status', self::FINAL_SUBSCRIPTION_STATUSES)
+            ->update([
+                'status' => 'completed',
                 'updated_at' => current_time('mysql')
             ]);
 
-            $transaction = $subscriptionTransaction->getTransaction($transactionId);
-            $subscriptionModel = new Subscription();
-        
-            // Check For Payment EOT
-            if ($subscriptionModel->bill_times && $cycleNumber >= $subscriptionModel->bill_times) {
-                // we will update the subscription status to completed
-                $subscriptionModel->updateSubscription($subscriptionModel->id, [
-                    'status' => 'completed',
-                    'bill_count' => $cycleNumber
-                ]);
-
-                SubmissionActivity::createActivity(array(
-                    'form_id' => $submissionModel->form_id,
-                    'submission_id' => $submissionModel->id,
-                    'type' => 'activity',
-                    'created_by' => 'Paymattic BOT',
-                    'content' => __('The Subscription Term Period has been completed', 'wp-payment-form-pro')
-                ));
-
-                $updatedSubscription = $subscriptionModel->getSubscription($subscriptionModel->id);
-                do_action('wppayform/subscription_payment_eot_completed', $submissionModel, $updatedSubscription, $submissionModel->form_id, []);
-                do_action('wppayform/subscription_payment_eot_completed_authorizedotnet', $submissionModel, $updatedSubscription, $submissionModel->form_id, []);
-            } 
-
+        if (!$isCompleted) {
+            return;
         }
 
-        return;
+        SubmissionActivity::createActivity(array(
+            'form_id' => $submission->form_id,
+            'submission_id' => $submission->id,
+            'type' => 'activity',
+            'created_by' => 'Paymattic BOT',
+            'content' => __('The Subscription Term Period has been completed', 'xendit-payment-for-paymattic')
+        ));
+
+        $updatedSubscription = $subscriptionModel->getSubscription($subscriptionId);
+        do_action('wppayform/subscription_payment_eot_completed', $submission, $updatedSubscription, $submission->form_id, []);
+        do_action('wppayform/subscription_payment_eot_completed_xendit', $submission, $updatedSubscription, $submission->form_id, []);
     }
 
     private function handleRecurringFailed($data)
