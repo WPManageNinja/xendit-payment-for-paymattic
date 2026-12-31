@@ -16,6 +16,8 @@ use WPPayForm\App\Models\Transaction;
 
 class IPN
 {
+    const FINAL_STATUSES = ['paid', 'refunded', 'partially-refunded'];
+
     public function init()
     {
         $this->verifyIPN();
@@ -32,6 +34,11 @@ class IPN
             return;
         }
 
+        if (!$this->isValidCallbackToken()) {
+            status_header(400);
+            exit;
+        }
+
         // Set initial post data to empty string
         $post_data = '';
 
@@ -46,17 +53,33 @@ class IPN
         $data =  json_decode($post_data);
 
         if (!is_object($data)) {
-            error_log("Invalid or empty JSON received.");
             return;
         }
 
         if (!property_exists($data, 'event')) {
-            $this->handleInvoicePaid($data);
+            $this->runLocked('invoice_' . $this->getLockId($data->id ?? ''), function () use ($data) {
+                $this->handleInvoicePaid($data);
+            });
         } else {
             $this->handleIpn($data);
         }
 
         exit(200);
+    }
+
+    private function isValidCallbackToken()
+    {
+        $expectedToken = XenditSettings::getWebhookToken();
+        $receivedToken = isset($_SERVER['HTTP_X_CALLBACK_TOKEN'])
+            ? sanitize_text_field(wp_unslash($_SERVER['HTTP_X_CALLBACK_TOKEN']))
+            : '';
+
+        // hash_equals('', '') is true, so a missing token on either side must be rejected first.
+        if (!$expectedToken || !$receivedToken) {
+            return false;
+        }
+
+        return hash_equals($expectedToken, $receivedToken);
     }
 
     protected function handleIpn($data)
@@ -71,7 +94,9 @@ class IPN
                     $this->handleRecurringPlanDeActivated($data->data);
                     break;
                 case 'recurring_cycle_succeeded':
-                    $this->handleRecurringSucceeded($data->data);
+                    $this->runLocked('plan_' . $this->getLockId($data->data->plan_id ?? ''), function () use ($data) {
+                        $this->handleRecurringSucceeded($data->data);
+                    });
                     break;
                 case 'recurring_cycle_failed':
                     $this->handleRecurringFailed($data->data);
@@ -84,8 +109,36 @@ class IPN
             }
             
         } catch (\Exception $e) {
-            // exit with message
-            return $e->getMessage();
+            // A non-2xx response makes Xendit retry instead of dropping the event.
+            status_header(500);
+        }
+    }
+
+    private function getLockId($vendorId)
+    {
+        return is_string($vendorId) ? $vendorId : '';
+    }
+
+    /**
+     * Handles one delivery per payment at a time, so a retry can finish an interrupted
+     * confirmation without running alongside the original one.
+     */
+    private function runLocked($key, callable $callback)
+    {
+        global $wpdb;
+        $lockName = 'wpf_xendit_' . md5(DB_NAME . $wpdb->prefix . $key);
+        $acquired = $wpdb->get_var($wpdb->prepare('SELECT GET_LOCK(%s, 10)', $lockName));
+
+        // NULL means the database has no GET_LOCK; still process the payment rather than drop it.
+        if (null !== $acquired && !(int) $acquired) {
+            status_header(503);
+            return;
+        }
+
+        try {
+            $callback();
+        } finally {
+            $wpdb->get_var($wpdb->prepare('SELECT RELEASE_LOCK(%s)', $lockName));
         }
     }
 
@@ -205,48 +258,134 @@ class IPN
 
     protected function handleInvoicePaid($data)
     {
-        $invoiceId = $data->id;
-        $externalId = $data->external_id;
-        $status = strtolower($data->status);
+        $invoiceId = isset($data->id) && is_string($data->id) ? sanitize_text_field($data->id) : '';
 
-        //get transaction from database
+        if (!$invoiceId) {
+            return;
+        }
+
         $transaction = Transaction::where('charge_id', $invoiceId)
             ->where('payment_method', 'xendit')
             ->first();
 
-        if (!$transaction || $transaction->payment_method != 'xendit' || $transaction->payment_status == $status) {
+        if (!$transaction) {
             return;
         }
 
-        $submissionModel = new Submission();
-        $submission = $submissionModel->getSubmission($transaction->submission_id);
+        $submission = (new Submission())->getSubmission($transaction->submission_id);
 
-        if ($submission->submission_hash != $externalId) {
-            // not our invoice
+        if (!$submission) {
             return;
         }
 
-        $invoice = $this->makeApiCall('invoices/' . $invoiceId, [], $transaction->form_id, '');
+        $isInterrupted = $this->isInterruptedConfirmation($transaction, $submission);
+
+        // A late or repeated webhook must not re-fire payment events or undo a refund.
+        if (!$isInterrupted && in_array($transaction->status, self::FINAL_STATUSES, true)) {
+            return;
+        }
+
+        // The webhook body is only a lookup key. Status, amount and currency come from Xendit's API.
+        $invoice = $this->makeApiCall('invoices/' . rawurlencode($invoiceId), [], $transaction->form_id, 'GET');
 
         if (!$invoice || is_wp_error($invoice)) {
+            // A non-2xx response makes Xendit retry; a 200 here would lose the payment confirmation.
+            status_header(503);
+            return;
+        }
+
+        if (Arr::get($invoice, 'id') !== $invoiceId || Arr::get($invoice, 'external_id') !== $submission->submission_hash) {
+            return;
+        }
+
+        $status = strtolower(sanitize_text_field(Arr::get($invoice, 'status', '')));
+
+        // Xendit moves a paid invoice to SETTLED once the funds reach the merchant balance.
+        if ('settled' === $status) {
+            $status = 'paid';
+        }
+
+        if (!$status || (!$isInterrupted && $transaction->status === $status)) {
+            return;
+        }
+
+        if ('paid' === $status && !$this->invoiceMatchesTransaction($invoice, $transaction, $submission)) {
+            SubmissionActivity::createActivity(array(
+                'form_id' => $transaction->form_id,
+                'submission_id' => $transaction->submission_id,
+                'type' => 'info',
+                'created_by' => 'PayForm Bot',
+                'content' => sprintf(
+                    /* translators: %s: Xendit invoice ID */
+                    __('Xendit invoice %s was not marked as paid because its amount or currency does not match this submission. Please review it in your Xendit dashboard.', 'xendit-payment-for-paymattic'),
+                    esc_html($invoiceId)
+                )
+            ));
+            return;
+        }
+
+        if ('paid' === $status && !$isInterrupted && !$this->claimPaidTransition($transaction)) {
             return;
         }
 
         do_action('wppayform/form_submission_activity_start', $transaction->form_id);
 
         $updateData = [
-            'payment_note'     => maybe_serialize($data),
-            'charge_id'        => sanitize_text_field($invoiceId),
-            'status' => $status
+            'payment_note' => maybe_serialize($invoice),
+            'charge_id'    => $invoiceId,
+            'status'       => $status
         ];
 
         $xenditProcessor = new XenditProcessor();
-        if ('paid' == $status) {
+        if ('paid' === $status) {
             $xenditProcessor->markAsPaid($status, $updateData, $transaction);
         } else {
             $xenditProcessor->handleOtherStatus($status, $updateData, $transaction);
         }
-        
+    }
+
+    /**
+     * Only one of several concurrent deliveries can change the row, so payment events fire once.
+     */
+    private function claimPaidTransition($transaction)
+    {
+        return (bool) Transaction::where('id', $transaction->id)
+            ->where(function ($query) {
+                $query->whereNotIn('status', self::FINAL_STATUSES)
+                    ->orWhereNull('status');
+            })
+            ->update([
+                'status'     => 'paid',
+                'updated_at' => current_time('mysql')
+            ]);
+    }
+
+    /**
+     * The transaction is marked paid before the submission. If the request died in between,
+     * the next delivery has to finish the job. Other submission statuses are left alone,
+     * because an admin may have set them on purpose.
+     */
+    private function isInterruptedConfirmation($transaction, $submission)
+    {
+        return 'paid' === $transaction->status
+            && in_array($submission->payment_status, ['pending', 'expired'], true);
+    }
+
+    private function invoiceMatchesTransaction($invoice, $transaction, $submission)
+    {
+        // Xendit reports major units; payment_total is stored multiplied by 100 for every currency.
+        $invoiceTotal = (int) round(Arr::get($invoice, 'amount', 0) * 100);
+        $expectedTotal = (int) $transaction->payment_total;
+        $currency = strtoupper($submission->currency);
+
+        // Xendit drops the decimals of these currencies when it creates the invoice.
+        if (in_array($currency, ['IDR', 'VND'], true)) {
+            $expectedTotal -= $expectedTotal % 100;
+        }
+
+        return $expectedTotal > 0
+            && $invoiceTotal >= $expectedTotal
+            && strtoupper(Arr::get($invoice, 'currency', '')) === $currency;
     }
 
     private function handleRecurringSucceeded($recurringCharge)
@@ -284,6 +423,11 @@ class IPN
             $isTimedOut = $this->isTimedOut($transaction);
 
             if ($transaction) {
+                // A redelivered first cycle must not undo a refund or re-fire events.
+                if (!$this->isInterruptedConfirmation($transaction, $submissionModel) && !$this->claimPaidTransition($transaction)) {
+                    return;
+                }
+
                 // update the transaction status to paid
                 $transaction->update([
                     'status' => 'paid',
