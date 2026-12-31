@@ -30,6 +30,9 @@ class XenditProcessor
 
     protected $form;
 
+    // Paymattic never saves this tax for subscriptions, so it is kept from validation until checkout.
+    private $signupFeeTax = 0;
+
     public function init()
     {
         new  \XenditPaymentForPaymattic\Settings\XenditElement();
@@ -115,7 +118,7 @@ class XenditProcessor
                 $transaction = $this->createPendingTransaction($submission, $paymentMode);
             }
 
-           (new XenditSubscription())->handleSubscription($transaction, $submission, $form, []); 
+           (new XenditSubscription())->handleSubscription($transaction, $submission, $form, [], $this->signupFeeTax);
         } else {
             $this->handleRedirect($transaction, $submission, $form, $paymentMode);
         }
@@ -449,8 +452,27 @@ class XenditProcessor
             ), 423);
         }
 
+        $this->signupFeeTax = $validSubscriptions ? $this->getSignupFeeTax($paymentItems, $validSubscriptions[0]) : 0;
+
         return $paymentItems;
     }
+
+    /**
+     * An order can have several tax fields, and each one taxes the signup fee.
+     */
+    private function getSignupFeeTax($paymentItems, $subscriptionItem)
+    {
+        $signupFeeTax = 0;
+
+        foreach ($paymentItems as $paymentItem) {
+            if ('tax_line' === Arr::get($paymentItem, 'type') && Arr::get($paymentItem, 'parent_holder') === Arr::get($subscriptionItem, 'element_id')) {
+                $signupFeeTax += max(0, (int) Arr::get($paymentItem, 'signup_fee', 0));
+            }
+        }
+
+        return $signupFeeTax;
+    }
+
     /**
      * Cancel subscription (user dashboard or admin).
      * Paymattic calls: do_action('wppayform/subscription_settings_cancel_xendit', $formId, $submission, $subscription)

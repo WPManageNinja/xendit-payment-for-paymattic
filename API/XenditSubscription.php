@@ -13,12 +13,17 @@ use XenditPaymentForPaymattic\Settings\XenditSettings;
 
 class XenditSubscription
 {
-    public function handleSubscription($transaction, $submission, $form, $paymentItems = array())
+    public function handleSubscription($transaction, $submission, $form, $paymentItems = array(), $signupFeeTax = 0)
     {
         try {
             $currency = strtoupper($submission->currency);
             $subscriptionModel = $this->getValidSubscription($submission, $form, $paymentItems);
             $this->validateMinimumAmount($subscriptionModel, $currency);
+
+            if ($signupFeeTax) {
+                (new Subscription())->updateMeta($subscriptionModel->id, 'xendit_signup_fee_tax', $signupFeeTax);
+            }
+
             // create the customer
             $xenditCustomerId = static::getOrCreateXenditCustomer($submission, $form->ID);
             if (is_wp_error($xenditCustomerId)) {

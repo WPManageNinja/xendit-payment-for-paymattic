@@ -587,7 +587,7 @@ class IPN
             'created_by' => 'Paymattic BOT',
             'content' => sprintf(
                 /* translators: %s: Xendit cycle ID */
-                __('The signup fee was charged more than once. Please refund the extra signup fee for Xendit charge %s.', 'xendit-payment-for-paymattic'),
+                __('The signup fee was charged more than once. Please refund the extra signup fee and its tax, if any, for Xendit charge %s.', 'xendit-payment-for-paymattic'),
                 sanitize_text_field($vendorChargeId)
             )
         ));

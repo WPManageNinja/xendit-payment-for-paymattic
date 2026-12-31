@@ -198,7 +198,14 @@ class XenditPlan
             $price += (int) $subscription->initial_amount;
         }
 
-        $price = (int) round($price * (1 - self::getDiscountRate($subscription)) + $tax * $quantity);
+        $price = $price * (1 - self::getDiscountRate($subscription)) + $tax * $quantity;
+
+        if ($withSignupFee) {
+            // The order form shows this tax on the full signup fee, without the coupon.
+            $price += (int) Arr::get((array) (new Subscription())->getMetas($subscription->id), 'xendit_signup_fee_tax', 0);
+        }
+
+        $price = (int) round($price);
 
         $currency = Submission::where('id', $subscription->submission_id)->value('currency');
 
