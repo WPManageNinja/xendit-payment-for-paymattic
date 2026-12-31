@@ -105,13 +105,10 @@ class XenditPlan
         }
         $anchorDate = self::getAnchorDateForXendit($anchorTimestamp);
 
-        $amount = (int)($subscription->recurring_amount / 100);
+        $amount = self::getPrice($subscription, true);
 
-        if ($subscription->initial_amount) {
-            $amount += (int)($subscription->initial_amount / 100);
-        }
-
-        if ($amount <= 0) {
+        // The plan drops to the recurring price after the first cycle, so that must be chargeable too.
+        if ($amount <= 0 || self::getPrice($subscription) <= 0) {
             throw new \Exception(__('Invalid subscription amount. Amount must be greater than zero.', 'xendit-payment-for-paymattic'));
         }
 
@@ -180,6 +177,20 @@ class XenditPlan
         }
 
         return $planResponse;
+    }
+
+    /**
+     * Price per cycle in Xendit's major units.
+     */
+    public static function getPrice($subscription, $withSignupFee = false)
+    {
+        $price = (int) ($subscription->recurring_amount / 100);
+
+        if ($withSignupFee) {
+            $price += (int) ($subscription->initial_amount / 100);
+        }
+
+        return $price;
     }
 
     public static function activatePlan($plan, $formId)

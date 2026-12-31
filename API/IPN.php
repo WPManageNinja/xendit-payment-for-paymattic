@@ -96,6 +96,7 @@ class IPN
                 case 'recurring_cycle_succeeded':
                     $this->runLocked('plan_' . $this->getLockId($data->data->plan_id ?? ''), function () use ($data) {
                         $this->handleRecurringSucceeded($data->data);
+                        $this->removeSignupFee($data->data);
                     });
                     break;
                 case 'recurring_cycle_failed':
@@ -173,14 +174,6 @@ class IPN
             do_action('wppayform/payment_sucess_xendit', $submissionModel, $transaction, $submissionModel->form_id);
             do_action('wppayform/subscription_payment_received', $submissionModel, $transaction, $submissionModel->form_id, $subscriptionModel);
             do_action('wppayform/subscription_payment_received_xendit', $submissionModel, $transaction, $submissionModel->form_id, $subscriptionModel);
-        } else if ($subscriptionModel->initial_amount) {
-            // update the subscription in xendit to the eactual recurring amount
-            // make api call to xendit to update the plan
-            $updatedXenditPlan = $this->makeApiCall('recurring/plans/' . $vendorSubscriptionId, [
-                'amount' => (int)($subscriptionModel->recurring_amount / 100),
-                'currency' => strtoupper($submissionModel->currency)
-            ], $subscriptionModel->form_id, 'PATCH');
-
         }
 
 
@@ -442,6 +435,7 @@ class IPN
                     'payment_total' => $subscriptionTransaction->getPaymentTotal($subscriptionModel->id)
                 ]);
                 $this->activateSubscription($subscriptionModel->id, $isTimedOut);
+                $this->noteRepeatedSignupFee($subscriptionModel, $vendorChargeId, $amount);
 
                 // update submission to paid if not already
                 // payment_total stays untouched: it holds one-time items only, and Paymattic
@@ -490,6 +484,7 @@ class IPN
                 ]);
 
                 $this->activateSubscription($subscriptionModel->id);
+                $this->noteRepeatedSignupFee($subscriptionModel, $vendorChargeId, $amount);
             }
 
             $this->maybeCompleteSubscription($subscriptionModel->id, $submissionModel, $cycleNumber);
@@ -500,6 +495,102 @@ class IPN
                 do_action('wppayform/subscription_payment_received_xendit', $submissionModel, $transaction, $submissionModel->form_id, $subscriptionModel);
             }
         }
+    }
+
+    /**
+     * A Xendit plan has one price for all cycles, so the signup fee is part of that price
+     * until the first cycle is charged. Throws on failure, so Xendit sends the event again.
+     */
+    private function removeSignupFee($recurringCharge)
+    {
+        $vendorSubscriptionId = $recurringCharge->plan_id ?? null;
+
+        if (!$vendorSubscriptionId) {
+            return;
+        }
+
+        $subscription = Subscription::where('vendor_subscriptipn_id', $vendorSubscriptionId)->first();
+
+        if (!$subscription || 'completed' === $subscription->status) {
+            return;
+        }
+
+        $recurringPrice = XenditPlan::getPrice($subscription);
+        $priceWithFee = XenditPlan::getPrice($subscription, true);
+
+        // Checked on every cycle, so a fee that is still in the price is removed after the next charge.
+        if ($priceWithFee === $recurringPrice || (int) ($recurringCharge->amount ?? 0) !== $priceWithFee) {
+            return;
+        }
+
+        $planPath = 'recurring/plans/' . $vendorSubscriptionId;
+
+        if (is_wp_error($this->makeApiCall($planPath, ['amount' => $recurringPrice], $subscription->form_id, 'PATCH'))) {
+            $plan = $this->makeApiCall($planPath, [], $subscription->form_id, 'GET');
+
+            // Xendit rejects changes to an ended plan, which has no more cycles to charge.
+            if (!is_wp_error($plan) && 'INACTIVE' === Arr::get($plan, 'status')) {
+                return;
+            }
+
+            throw new \Exception('Could not update the Xendit plan price');
+        }
+
+        // Xendit sets a cycle's price when it creates the cycle, so the plan update misses the next one
+        // if it already exists. Read the cycles after the update to catch one created just before it.
+        $cycles = $this->makeApiCall($planPath . '/cycles', [], $subscription->form_id, 'GET', true);
+
+        if (is_wp_error($cycles)) {
+            throw new \Exception('Could not read the Xendit plan cycles');
+        }
+
+        foreach ($cycles['data'] as $cycle) {
+            if ('SCHEDULED' !== Arr::get($cycle, 'status') || (int) Arr::get($cycle, 'amount') !== $priceWithFee) {
+                continue;
+            }
+
+            $updatedCycle = $this->makeApiCall($planPath . '/cycles/' . Arr::get($cycle, 'id'), ['amount' => $recurringPrice], $subscription->form_id, 'PATCH');
+
+            if (is_wp_error($updatedCycle)) {
+                throw new \Exception('Could not update the Xendit cycle price');
+            }
+        }
+    }
+
+    /**
+     * The next cycle can be charged before the fee is removed, for example during a Xendit outage.
+     * The merchant has to refund that, so leave a note on the entry.
+     */
+    private function noteRepeatedSignupFee($subscription, $vendorChargeId, $amount)
+    {
+        $priceWithFee = XenditPlan::getPrice($subscription, true);
+
+        if ($priceWithFee === XenditPlan::getPrice($subscription) || $amount !== $priceWithFee * 100) {
+            return;
+        }
+
+        $earlierCharge = Transaction::where('subscription_id', $subscription->id)
+            ->where('payment_method', 'xendit')
+            ->where('status', 'paid')
+            ->where('payment_total', $amount)
+            ->where('charge_id', '!=', $vendorChargeId)
+            ->first();
+
+        if (!$earlierCharge) {
+            return;
+        }
+
+        SubmissionActivity::createActivity(array(
+            'form_id' => $subscription->form_id,
+            'submission_id' => $subscription->submission_id,
+            'type' => 'activity',
+            'created_by' => 'Paymattic BOT',
+            'content' => sprintf(
+                /* translators: %s: Xendit cycle ID */
+                __('The signup fee was charged more than once. Please refund the extra signup fee for Xendit charge %s.', 'xendit-payment-for-paymattic'),
+                sanitize_text_field($vendorChargeId)
+            )
+        ));
     }
 
     /**
@@ -574,7 +665,7 @@ class IPN
         error_log('Payment failed: ' . json_encode($data));
     }
 
-    public function makeApiCall($path, $args, $formId, $method = 'GET')
+    public function makeApiCall($path, $args, $formId, $method = 'GET', $expectsList = false)
     {
         $apiKey = (new XenditSettings())->getApiKey($formId);
         // we are using basic authentication , we will use the api key as username and password empty so add : at the end
@@ -622,7 +713,11 @@ class IPN
         $responseData = json_decode($body, true);
 
 
-        if (empty($responseData['id'])) {
+        $isValid = $expectsList
+            ? 200 === (int) wp_remote_retrieve_response_code($response) && is_array(Arr::get((array) $responseData, 'data'))
+            : !empty($responseData['id']);
+
+        if (!$isValid) {
             $message = Arr::get($responseData, 'detail');
             if (!$message) {
                 $message = Arr::get($responseData, 'error.message');
