@@ -46,9 +46,12 @@ class XenditSubscription
 
             $transaction->update([
                 'subscription_id' => $subscriptionModel->id,
-                'payment_total' => $subscriptionModel->recurring_amount,
+                'payment_total' => XenditPlan::getPrice($subscriptionModel, true),
                 'transaction_type' => 'subscription',
             ]);
+
+            // Saved before the plan ID, because webhooks find the subscription by that ID.
+            XenditPlan::savePlanPrices($subscriptionModel);
 
             Subscription::where('id', $subscriptionModel->id)
                 ->update($updateData);
@@ -280,7 +283,7 @@ class XenditSubscription
         }
         
         $minimumAmount = $minimumAmounts[$currency];
-        if (($subscription->recurring_amount / 100) < $minimumAmount) {
+        if ((XenditPlan::getPrice($subscription) / 100) < $minimumAmount) {
             wp_send_json([
                 'errors' => sprintf(
                     __('Minimum amount for Xendit is %s %s', 'xendit-payment-for-paymattic'),

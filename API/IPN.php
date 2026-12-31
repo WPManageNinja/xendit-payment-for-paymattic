@@ -515,17 +515,17 @@ class IPN
             return;
         }
 
-        $recurringPrice = XenditPlan::getPrice($subscription);
-        $priceWithFee = XenditPlan::getPrice($subscription, true);
+        $chargedAmount = (int) round(($recurringCharge->amount ?? 0) * 100);
+        list($recurringPrice, $priceWithFee) = XenditPlan::getPlanPrices($subscription);
 
         // Checked on every cycle, so a fee that is still in the price is removed after the next charge.
-        if ($priceWithFee === $recurringPrice || (int) ($recurringCharge->amount ?? 0) !== $priceWithFee) {
+        if ($priceWithFee === $recurringPrice || $chargedAmount !== $priceWithFee) {
             return;
         }
 
         $planPath = 'recurring/plans/' . $vendorSubscriptionId;
 
-        if (is_wp_error($this->makeApiCall($planPath, ['amount' => $recurringPrice], $subscription->form_id, 'PATCH'))) {
+        if (is_wp_error($this->makeApiCall($planPath, ['amount' => $recurringPrice / 100], $subscription->form_id, 'PATCH'))) {
             $plan = $this->makeApiCall($planPath, [], $subscription->form_id, 'GET');
 
             // Xendit rejects changes to an ended plan, which has no more cycles to charge.
@@ -545,11 +545,11 @@ class IPN
         }
 
         foreach ($cycles['data'] as $cycle) {
-            if ('SCHEDULED' !== Arr::get($cycle, 'status') || (int) Arr::get($cycle, 'amount') !== $priceWithFee) {
+            if ('SCHEDULED' !== Arr::get($cycle, 'status') || (int) round(Arr::get($cycle, 'amount', 0) * 100) !== $priceWithFee) {
                 continue;
             }
 
-            $updatedCycle = $this->makeApiCall($planPath . '/cycles/' . Arr::get($cycle, 'id'), ['amount' => $recurringPrice], $subscription->form_id, 'PATCH');
+            $updatedCycle = $this->makeApiCall($planPath . '/cycles/' . Arr::get($cycle, 'id'), ['amount' => $recurringPrice / 100], $subscription->form_id, 'PATCH');
 
             if (is_wp_error($updatedCycle)) {
                 throw new \Exception('Could not update the Xendit cycle price');
@@ -563,9 +563,9 @@ class IPN
      */
     private function noteRepeatedSignupFee($subscription, $vendorChargeId, $amount)
     {
-        $priceWithFee = XenditPlan::getPrice($subscription, true);
+        list($recurringPrice, $priceWithFee) = XenditPlan::getPlanPrices($subscription);
 
-        if ($priceWithFee === XenditPlan::getPrice($subscription) || $amount !== $priceWithFee * 100) {
+        if ($priceWithFee === $recurringPrice || $amount !== $priceWithFee) {
             return;
         }
 
