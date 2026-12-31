@@ -17,10 +17,8 @@ class XenditSubscription
     {
         try {
             $currency = strtoupper($submission->currency);
-            // validate minimum amount
-            $this->validateMinimumAmount($transaction, $currency);
-            // get the subscription
             $subscriptionModel = $this->getValidSubscription($submission, $form, $paymentItems);
+            $this->validateMinimumAmount($subscriptionModel, $currency);
             // create the customer
             $xenditCustomerId = static::getOrCreateXenditCustomer($submission, $form->ID);
             if (is_wp_error($xenditCustomerId)) {
@@ -48,7 +46,6 @@ class XenditSubscription
 
             $transaction->update([
                 'subscription_id' => $subscriptionModel->id,
-                'payment_mode' => $submission->payment_mode,
                 'payment_total' => $subscriptionModel->recurring_amount,
                 'transaction_type' => 'subscription',
             ]);
@@ -187,6 +184,10 @@ class XenditSubscription
             ), 423);
         }
 
+        if (!$validSubscriptions) {
+            throw new \Exception(__('No valid subscription found for this payment.', 'xendit-payment-for-paymattic'));
+        }
+
         return $validSubscriptions[0];
     }
     private function updateSubscriptionRecord($plan, $submission, $status)
@@ -270,7 +271,7 @@ class XenditSubscription
     }
 
     // Validate minimum payment amount for Xendit currencies
-    private function validateMinimumAmount($transaction, $currency)
+    private function validateMinimumAmount($subscription, $currency)
     {
         $minimumAmounts = $this->getMinimumAmounts();
         
@@ -279,7 +280,6 @@ class XenditSubscription
         }
         
         $minimumAmount = $minimumAmounts[$currency];
-        $subscription = Subscription::where('submission_id', $transaction->submission_id)->first();
         if (($subscription->recurring_amount / 100) < $minimumAmount) {
             wp_send_json([
                 'errors' => sprintf(

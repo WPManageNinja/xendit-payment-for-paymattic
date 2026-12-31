@@ -111,10 +111,42 @@ class XenditProcessor
         $currency = apply_filters('wppayform/xendit_supported_currency', $currency, $submission);
 
         if ($hasSubscriptions) {
+            if (!$transaction) {
+                $transaction = $this->createPendingTransaction($submission, $paymentMode);
+            }
+
            (new XenditSubscription())->handleSubscription($transaction, $submission, $form, []); 
         } else {
             $this->handleRedirect($transaction, $submission, $form, $paymentMode);
         }
+    }
+
+    /**
+     * Core only creates a transaction when the order has one-time items. Without one, the webhook
+     * for the first charge has no payment to mark as paid.
+     */
+    private function createPendingTransaction($submission, $paymentMode)
+    {
+        $transactionData = array(
+            'form_id' => $submission->form_id,
+            'user_id' => $submission->user_id,
+            'submission_id' => $submission->id,
+            'charge_id' => '',
+            'payment_method' => $this->method,
+            'payment_mode' => $paymentMode,
+            'payment_total' => 0,
+            'currency' => $submission->currency,
+            'status' => 'pending',
+            'created_at' => current_time('mysql'),
+            'updated_at' => current_time('mysql'),
+        );
+
+        $transaction = (new Transaction())->createTransaction($transactionData);
+
+        // Core uses this to expire payments that are never completed.
+        do_action('wppayform/after_transaction_data_insert', $transaction->id, $transactionData);
+
+        return $transaction;
     }
 
     private function getSuccessURL($form, $submission)
@@ -425,51 +457,91 @@ class XenditProcessor
      */
     public function cancelSubscription($formId, $submission, $subscription)
     {
-        $subscription = is_object($subscription) ? (array) $subscription : $subscription;
-        $formId     = absint($formId);
-        $planId     = Arr::get($subscription, 'vendor_subscriptipn_id') ?: Arr::get($subscription, 'vendor_plan_id');
-        $subId      = Arr::get($subscription, 'id');
-        $submissionId = Arr::get($subscription, 'submission_id');
+        // The entry page sends this subscription from the browser, so only its ID is used, and only within this entry.
+        $subscription = Subscription::where('id', absint(Arr::get($subscription, 'id')))
+            ->where('submission_id', $submission->id)
+            ->first();
+
+        if (!$subscription) {
+            wp_send_json_error(array('message' => __('Subscription not found.', 'xendit-payment-for-paymattic')), 404);
+        }
+
+        if ('completed' === $subscription->status) {
+            wp_send_json_error(array('message' => __('This subscription has already ended.', 'xendit-payment-for-paymattic')), 423);
+        }
+
+        $planId = $subscription->vendor_subscriptipn_id;
 
         if (!$planId) {
             wp_send_json_error(array('message' => __('No Xendit plan ID found. Cannot cancel subscription.', 'xendit-payment-for-paymattic')), 423);
-            return;
         }
 
-        $updateData = array(
-            'status' => 'INACTIVE',
-            'cancellation_reason' => 'User requested cancellation',
-            'cancelled_at' => date('Y-m-d H:i:s'),
-            'cancelled_by' => 'merchant'
-        );
+        $plan = $this->deactivatePlan($planId, $submission->form_id);
 
-        $response = (new IPN())->makeApiCall("recurring/plans/{$planId}", $updateData, $formId, 'PATCH');
-
-        if (is_wp_error($response)) {
-            wp_send_json_error(array('message' => $response->get_error_message() ?: __('Failed to cancel subscription.', 'xendit-payment-for-paymattic')), 423);
-            return;
+        if (!$plan) {
+            wp_send_json_error(array('message' => __("Can't cancel the subscription at this moment. Please try again", 'xendit-payment-for-paymattic')), 423);
         }
 
-        $subscriptionModel = new Subscription();
-        $subscriptionModel->where('id', $subId)->update(array('status' => 'cancelled'));
+        // It can be cancelled here but still running at Xendit, for example after a payment timeout.
+        $isNewlyCancelled = 'cancelled' !== $subscription->status;
 
-        SubmissionActivity::createActivity(array(
-            'form_id' => $formId,
-            'submission_id' => $submissionId,
-            'type' => 'info',
-            'created_by' => 'PayForm Bot',
-            'content' => sprintf(__('Subscription Cancelled with Subscription ID: %s', 'xendit-payment-for-paymattic'), $planId)
-        ));
+        // Xendit also sends a webhook for this, so whichever comes first records the cancellation.
+        $isRecorded = Subscription::where('id', $subscription->id)
+            ->whereNotIn('status', IPN::FINAL_SUBSCRIPTION_STATUSES)
+            ->update(array(
+                'status' => 'cancelled',
+                'updated_at' => current_time('mysql')
+            ));
 
-        do_action('wppayform_subscription_cancelled', $subscription);
-        do_action('wppayform_subscription_cancelled_xendit', $subscription);
+        $subscription->status = 'cancelled';
 
-        // Trigger cancellation emails (same as Stripe)
-        do_action('wppayform/send_email_after_subscription_cancel_', $formId, $subscription, $submission);
-        do_action('wppayform/send_email_after_subscription_cancel_for_user', $submission);
-        do_action('wppayform/send_email_after_subscription_cancel_for_admin', $submission);
+        if ($isRecorded) {
+            SubmissionActivity::createActivity(array(
+                'form_id' => $submission->form_id,
+                'submission_id' => $submission->id,
+                'type' => 'info',
+                'created_by' => 'PayForm Bot',
+                'content' => sprintf(__('Subscription Cancelled with Subscription ID: %s', 'xendit-payment-for-paymattic'), $planId)
+            ));
+
+            do_action('wppayform/subscription_payment_canceled', $submission, $subscription, $submission->form_id, $plan);
+            do_action('wppayform/subscription_payment_canceled_xendit', $submission, $subscription, $submission->form_id, $plan);
+        }
+
+        if ($isNewlyCancelled) {
+            $subscriptionData = $subscription->toArray();
+
+            do_action('wppayform_subscription_cancelled', $subscriptionData);
+            do_action('wppayform_subscription_cancelled_xendit', $subscriptionData);
+
+            // The email hooks have no listeners until form_submission_activity_start loads the form's notifications.
+            do_action('wppayform/send_email_after_subscription_cancel_', $submission->form_id, $subscriptionData, $submission);
+            do_action('wppayform/form_submission_activity_start', $submission->form_id);
+            do_action('wppayform/send_email_after_subscription_cancel_for_user', $submission);
+            do_action('wppayform/send_email_after_subscription_cancel_for_admin', $submission);
+        }
 
         wp_send_json_success(array('message' => __('Subscription cancelled!', 'xendit-payment-for-paymattic')), 200);
+    }
+
+    /**
+     * @return array|false The plan, or false unless Xendit confirms that it will not charge again.
+     */
+    private function deactivatePlan($planId, $formId)
+    {
+        $planPath = 'recurring/plans/' . $planId;
+        $plan = (new IPN())->makeApiCall($planPath . '/deactivate', array(), $formId, 'POST');
+
+        if (is_wp_error($plan)) {
+            // Xendit refuses to stop a plan twice, and a timed out request may still have stopped it.
+            $plan = (new IPN())->makeApiCall($planPath, array(), $formId, 'GET');
+        }
+
+        if (is_wp_error($plan) || 'INACTIVE' !== Arr::get($plan, 'status')) {
+            return false;
+        }
+
+        return $plan;
     }
 
     /**
