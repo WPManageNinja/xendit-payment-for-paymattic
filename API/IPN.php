@@ -435,7 +435,6 @@ class IPN
                     'payment_total' => $subscriptionTransaction->getPaymentTotal($subscriptionModel->id)
                 ]);
                 $this->activateSubscription($subscriptionModel->id, $isTimedOut);
-                $this->noteRepeatedSignupFee($subscriptionModel, $vendorChargeId, $amount);
 
                 // update submission to paid if not already
                 // payment_total stays untouched: it holds one-time items only, and Paymattic
@@ -484,7 +483,7 @@ class IPN
                 ]);
 
                 $this->activateSubscription($subscriptionModel->id);
-                $this->noteRepeatedSignupFee($subscriptionModel, $vendorChargeId, $amount);
+                $this->noteRepeatedSignupFee($subscriptionModel, $vendorChargeId, $amount, $cycleNumber);
             }
 
             $this->maybeCompleteSubscription($subscriptionModel->id, $submissionModel, $cycleNumber);
@@ -560,24 +559,29 @@ class IPN
     /**
      * The next cycle can be charged before the fee is removed, for example during a Xendit outage.
      * The merchant has to refund that, so leave a note on the entry.
+     * Only the first cycle should include the fee, so any later cycle charged with it is the extra one.
      */
-    private function noteRepeatedSignupFee($subscription, $vendorChargeId, $amount)
+    private function noteRepeatedSignupFee($subscription, $vendorChargeId, $amount, $cycleNumber)
     {
         list($recurringPrice, $priceWithFee) = XenditPlan::getPlanPrices($subscription);
 
-        if ($priceWithFee === $recurringPrice || $amount !== $priceWithFee) {
+        if ($priceWithFee === $recurringPrice || $amount !== $priceWithFee || 1 === $cycleNumber) {
             return;
         }
 
-        $earlierCharge = Transaction::where('subscription_id', $subscription->id)
-            ->where('payment_method', 'xendit')
-            ->where('status', 'paid')
-            ->where('payment_total', $amount)
-            ->where('charge_id', '!=', $vendorChargeId)
-            ->first();
+        // Without a cycle number, a charge is the extra one only if an earlier charge already took the fee.
+        // A refund of that earlier charge does not make this one correct.
+        if (!$cycleNumber) {
+            $earlierCharge = Transaction::where('subscription_id', $subscription->id)
+                ->where('payment_method', 'xendit')
+                ->whereIn('status', self::FINAL_STATUSES)
+                ->where('payment_total', $amount)
+                ->where('charge_id', '!=', $vendorChargeId)
+                ->first();
 
-        if (!$earlierCharge) {
-            return;
+            if (!$earlierCharge) {
+                return;
+            }
         }
 
         SubmissionActivity::createActivity(array(
