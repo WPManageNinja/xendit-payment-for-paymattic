@@ -91,7 +91,9 @@ class IPN
                     $this->handleRecurringPlanActivated($data->data);
                     break;
                 case 'recurring_plan_inactivated':
-                    $this->handleRecurringPlanDeActivated($data->data);
+                    $this->runLocked('plan_' . $this->getLockId($data->data->id ?? ''), function () use ($data) {
+                        $this->handleRecurringPlanDeActivated($data->data);
+                    });
                     break;
                 case 'recurring_cycle_succeeded':
                     $this->runLocked('plan_' . $this->getLockId($data->data->plan_id ?? ''), function () use ($data) {
@@ -206,7 +208,16 @@ class IPN
 
         $subscriptionModel = Subscription::where('vendor_subscriptipn_id', $vendorSubscriptionId)->first();
 
+        if (!$subscriptionModel || in_array($subscriptionModel->status, self::FINAL_SUBSCRIPTION_STATUSES, true)) {
+            return;
+        }
+
         // Xendit also deactivates a plan after its last cycle; that is a completion, not a cancellation.
+        // This event can arrive before the last cycle's own webhook, so record those cycles first.
+        $this->recordSucceededCycles($subscriptionModel, $vendorSubscriptionId);
+
+        $subscriptionModel = Subscription::where('id', $subscriptionModel->id)->first();
+
         if (!$subscriptionModel || in_array($subscriptionModel->status, self::FINAL_SUBSCRIPTION_STATUSES, true)) {
             return;
         }
@@ -243,8 +254,47 @@ class IPN
 
         do_action('wppayform/subscription_payment_canceled', $submission, $subscriptionModel, $submission->form_id, $plan);
         do_action('wppayform/subscription_payment_canceled_xendit', $submission, $subscriptionModel, $submission->form_id, $plan);
+    }
 
-        exit(200);
+    /**
+     * Only fixed-term plans with cycles still unrecorded need this. Throws when Xendit can't be
+     * asked, so the inactivation is sent again instead of being recorded as a cancellation.
+     */
+    private function recordSucceededCycles($subscription, $planId)
+    {
+        $billTimes = absint($subscription->bill_times);
+
+        if (!$billTimes || absint($subscription->bill_count) >= $billTimes) {
+            return;
+        }
+
+        $planPath = 'recurring/plans/' . $planId . '/cycles';
+        $query = ['limit' => 100];
+        // Bounded, in case Xendit returns the same page again.
+        $maxPages = (int) ceil($billTimes / 100) + 1;
+
+        for ($page = 0; $page < $maxPages; $page++) {
+            $cycles = $this->makeApiCall($planPath, $query, $subscription->form_id, 'GET', true);
+
+            if (is_wp_error($cycles)) {
+                throw new \Exception('Could not read the Xendit plan cycles');
+            }
+
+            foreach ($cycles['data'] as $cycle) {
+                // The cycle comes from Xendit's API, so it is safe to record like a cycle webhook.
+                if ('SUCCEEDED' === Arr::get($cycle, 'status') && Arr::get($cycle, 'plan_id') === $planId) {
+                    $this->handleRecurringSucceeded((object) $cycle);
+                }
+            }
+
+            $lastCycle = end($cycles['data']);
+
+            if (empty($cycles['has_more']) || !$lastCycle) {
+                return;
+            }
+
+            $query['after_id'] = Arr::get($lastCycle, 'id');
+        }
     }
 
 
