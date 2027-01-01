@@ -582,7 +582,12 @@ class XenditProcessor
         }
 
         foreach ($subscriptions as $subscription) {
-            $planId = !empty($subscription->vendor_subscriptipn_id) ? $subscription->vendor_subscriptipn_id : (isset($subscription->vendor_plan_id) ? $subscription->vendor_plan_id : null);
+            // Xendit reports a plan that ran all its cycles as INACTIVE, the same as a cancelled one.
+            if ('completed' === $subscription->status) {
+                continue;
+            }
+
+            $planId =!empty($subscription->vendor_subscriptipn_id) ? $subscription->vendor_subscriptipn_id : (isset($subscription->vendor_plan_id) ? $subscription->vendor_plan_id : null);
             if (!$planId) {
                 continue;
             }
@@ -596,7 +601,10 @@ class XenditProcessor
             $localStatus = $subscription->status;
             $map = array('active' => 'active', 'inactive' => 'cancelled', 'cancelled' => 'cancelled');
             if ($status && isset($map[$status]) && $map[$status] !== $localStatus) {
-                $subscriptionModel->where('id', $subscription->id)->update(array('status' => $map[$status]));
+                // The last cycle's webhook can complete the subscription while Xendit is being asked.
+                Subscription::where('id', $subscription->id)
+                    ->where('status', '!=', 'completed')
+                    ->update(array('status' => $map[$status]));
             }
         }
     }
