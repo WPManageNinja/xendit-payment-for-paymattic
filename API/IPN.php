@@ -18,6 +18,14 @@ class IPN
 {
     const FINAL_STATUSES = ['paid', 'refunded', 'partially-refunded'];
 
+    const RENEWAL_NOTE = 'subscription payment synced from upstream';
+
+    // The Xendit environments whose token the callback carried.
+    private $callbackModes = [];
+
+    // Set once a callback's payment is matched to its environment; null means the selected mode.
+    private $apiMode = null;
+
     public function init()
     {
         $this->verifyIPN();
@@ -69,17 +77,50 @@ class IPN
 
     private function isValidCallbackToken()
     {
-        $expectedToken = XenditSettings::getWebhookToken();
         $receivedToken = isset($_SERVER['HTTP_X_CALLBACK_TOKEN'])
             ? sanitize_text_field(wp_unslash($_SERVER['HTTP_X_CALLBACK_TOKEN']))
             : '';
 
-        // hash_equals('', '') is true, so a missing token on either side must be rejected first.
-        if (!$expectedToken || !$receivedToken) {
+        $this->callbackModes = XenditSettings::getModesForWebhookToken($receivedToken);
+
+        return !empty($this->callbackModes);
+    }
+
+    /**
+     * The token shows which Xendit environment sent the callback, and the payment must belong to it.
+     * The payment's mode then picks the API key, because the merchant may have switched modes since.
+     */
+    private function acceptsPaymentMode($paymentMode)
+    {
+        // Payments saved without a mode are treated as the selected mode.
+        $mode = in_array($paymentMode, ['test', 'live'], true) ? $paymentMode : XenditSettings::getStoredMode();
+
+        if (!in_array($mode, $this->callbackModes, true)) {
+            // Not a 2xx, so Xendit keeps the event for retry and shows it as failed.
+            status_header(409);
             return false;
         }
 
-        return hash_equals($expectedToken, $receivedToken);
+        $this->apiMode = $mode;
+
+        return true;
+    }
+
+    /**
+     * Core leaves the submission's payment_mode empty, so a subscription's mode comes from its initial Xendit transaction.
+     * Renewal rows are skipped: versions up to 1.0.7 saved every renewal as 'test', whatever the mode.
+     */
+    private function acceptsSubscription($subscription)
+    {
+        $transaction = Transaction::where('submission_id', $subscription->submission_id)
+            ->where('payment_method', 'xendit')
+            ->where(function ($query) {
+                $query->whereNull('payment_note')->orWhere('payment_note', '!=', self::RENEWAL_NOTE);
+            })
+            ->orderBy('id', 'ASC')
+            ->first();
+
+        return $this->acceptsPaymentMode($transaction ? $transaction->payment_mode : null);
     }
 
     protected function handleIpn($data)
@@ -158,7 +199,7 @@ class IPN
 
         $subscriptionModel = Subscription::where('vendor_subscriptipn_id', $vendorSubscriptionId)->first();
 
-        if (!$subscriptionModel) {
+        if (!$subscriptionModel || !$this->acceptsSubscription($subscriptionModel)) {
             return;
         }
 
@@ -208,7 +249,7 @@ class IPN
 
         $subscriptionModel = Subscription::where('vendor_subscriptipn_id', $vendorSubscriptionId)->first();
 
-        if (!$subscriptionModel || in_array($subscriptionModel->status, self::FINAL_SUBSCRIPTION_STATUSES, true)) {
+        if (!$subscriptionModel || !$this->acceptsSubscription($subscriptionModel) || in_array($subscriptionModel->status, self::FINAL_SUBSCRIPTION_STATUSES, true)) {
             return;
         }
 
@@ -311,7 +352,7 @@ class IPN
             ->where('payment_method', 'xendit')
             ->first();
 
-        if (!$transaction) {
+        if (!$transaction || !$this->acceptsPaymentMode($transaction->payment_mode)) {
             return;
         }
 
@@ -442,7 +483,7 @@ class IPN
 
         $subscriptionModel = Subscription::where('vendor_subscriptipn_id', $vendorSubscriptionId)->first();
 
-        if (!$subscriptionModel) {
+        if (!$subscriptionModel || !$this->acceptsSubscription($subscriptionModel)) {
             return;
         }
 
@@ -526,8 +567,8 @@ class IPN
                     'payment_total' => $amount,
                     'status' => 'paid',
                     'currency' => $submissionModel->currency,
-                    'payment_mode' => $submissionModel->payment_mode ?: 'test',
-                    'payment_note' => sanitize_text_field('subscription payment synced from upstream'),
+                    'payment_mode' => $this->apiMode,
+                    'payment_note' => self::RENEWAL_NOTE,
                     'created_at' => current_time('mysql'),
                     'updated_at' => current_time('mysql')
                 ]);
@@ -560,7 +601,7 @@ class IPN
 
         $subscription = Subscription::where('vendor_subscriptipn_id', $vendorSubscriptionId)->first();
 
-        if (!$subscription || 'completed' === $subscription->status) {
+        if (!$subscription || 'completed' === $subscription->status || !$this->acceptsSubscription($subscription)) {
             return;
         }
 
@@ -721,7 +762,7 @@ class IPN
 
     public function makeApiCall($path, $args, $formId, $method = 'GET', $expectsList = false)
     {
-        $apiKey = (new XenditSettings())->getApiKey($formId);
+        $apiKey = (new XenditSettings())->getApiKey($formId, $this->apiMode);
         // we are using basic authentication , we will use the api key as username and password empty so add : at the end
         $basicAuthCred = $apiKey . ':';
         $basicAuthCred = base64_encode($basicAuthCred);

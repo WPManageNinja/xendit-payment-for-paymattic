@@ -273,16 +273,54 @@ class XenditSettings extends BasePaymentMethod
         return static::getStoredMode() === 'live';
     }
 
-    public function getApiKey($formId = false)
+    /**
+     * @param string|null $mode A payment's own mode, which may differ from the selected one after a mode switch.
+     */
+    public function getApiKey($formId = false, $mode = null)
     {
-        return Arr::get(static::getStoredSettings(), static::getStoredMode() . '_api_key', '');
+        if (!in_array($mode, ['test', 'live'], true)) {
+            $mode = static::getStoredMode();
+        }
+
+        return Arr::get(static::getStoredSettings(), $mode . '_api_key', '');
     }
 
-    public static function getWebhookToken()
+    public static function getWebhookToken($mode = null)
     {
-        $token = Arr::get(static::getStoredSettings(), static::getStoredMode() . '_webhook_token', '');
+        if (!in_array($mode, ['test', 'live'], true)) {
+            $mode = static::getStoredMode();
+        }
+
+        $token = Arr::get(static::getStoredSettings(), $mode . '_webhook_token', '');
 
         return sanitize_text_field((string) $token);
+    }
+
+    /**
+     * Payments made before a mode switch keep sending callbacks from their own Xendit environment,
+     * so a token from either environment is accepted. The caller must check that the payment
+     * belongs to a returned mode.
+     *
+     * @return string[] The modes whose saved token matches.
+     */
+    public static function getModesForWebhookToken($receivedToken)
+    {
+        $modes = [];
+
+        // hash_equals('', '') is true, so a missing token on either side must be rejected first.
+        if (!$receivedToken) {
+            return $modes;
+        }
+
+        foreach (['test', 'live'] as $mode) {
+            $expectedToken = static::getWebhookToken($mode);
+
+            if ($expectedToken && hash_equals($expectedToken, $receivedToken)) {
+                $modes[] = $mode;
+            }
+        }
+
+        return $modes;
     }
 
     /**
@@ -294,7 +332,7 @@ class XenditSettings extends BasePaymentMethod
         return (array) get_option('wppayform_payment_settings_xendit', []);
     }
 
-    private static function getStoredMode()
+    public static function getStoredMode()
     {
         return Arr::get(static::getStoredSettings(), 'payment_mode') === 'live' ? 'live' : 'test';
     }
