@@ -2,6 +2,9 @@
 
 namespace XenditPaymentForPaymattic\API;
 
+use WPPayForm\App\Models\OrderItem;
+use WPPayForm\App\Models\Submission;
+use WPPayForm\App\Models\Subscription;
 use WPPayForm\Framework\Support\Arr;
 use XenditPaymentForPaymattic\API\IPN;
 
@@ -105,13 +108,10 @@ class XenditPlan
         }
         $anchorDate = self::getAnchorDateForXendit($anchorTimestamp);
 
-        $amount = (int)($subscription->recurring_amount / 100);
+        $amount = self::getPrice($subscription, true);
 
-        if ($subscription->initial_amount) {
-            $amount += (int)($subscription->initial_amount / 100);
-        }
-
-        if ($amount <= 0) {
+        // The plan drops to the recurring price after the first cycle, so that must be chargeable too.
+        if ($amount <= 0 || self::getPrice($subscription) <= 0) {
             throw new \Exception(__('Invalid subscription amount. Amount must be greater than zero.', 'xendit-payment-for-paymattic'));
         }
 
@@ -121,7 +121,7 @@ class XenditPlan
             'customer_id' => $xenditCustomerId,
             'recurring_action' => 'PAYMENT',
             'currency' => strtoupper($submission->currency),
-            'amount' => $amount,
+            'amount' => $amount / 100,
             'schedule' => array(
                 'reference_id' => 'schedule_' . $subscription->id,
                 'interval' => self::getInterval($subscription->billing_interval),
@@ -144,7 +144,7 @@ class XenditPlan
                 'payment_method' => 'xendit',
                 'trial_days' => (int) ($subscription->trial_days ?? 0),
                 'billing_interval' => $subscription->billing_interval ?? 'month',
-                'recurring_amount' => (int)($subscription->recurring_amount / 100),
+                'recurring_amount' => self::getPrice($subscription) / 100,
                 'bill_times' => $subscription->bill_times ? (int) $subscription->bill_times : null,
             ),
             'success_return_url' => self::ensureValidXenditUrl($successUrl),
@@ -180,6 +180,96 @@ class XenditPlan
         }
 
         return $planResponse;
+    }
+
+    /**
+     * Price of one cycle, multiplied by 100 like every amount Paymattic stores.
+     *
+     * Quantity and coupon apply to every cycle. The signup fee is charged once per order.
+     */
+    public static function getPrice($subscription, $withSignupFee = false)
+    {
+        $quantity = max((int) $subscription->quantity, 1);
+        // Paymattic calculates this tax after the coupon, so it is not discounted again.
+        $tax = (int) $subscription->recurring_tax;
+        $price = ((int) $subscription->recurring_amount - $tax) * $quantity;
+
+        if ($withSignupFee) {
+            $price += (int) $subscription->initial_amount;
+        }
+
+        $price = $price * (1 - self::getDiscountRate($subscription)) + $tax * $quantity;
+
+        if ($withSignupFee) {
+            // The order form shows this tax on the full signup fee, without the coupon.
+            $price += (int) Arr::get((array) (new Subscription())->getMetas($subscription->id), 'xendit_signup_fee_tax', 0);
+        }
+
+        $price = (int) round($price);
+
+        $currency = Submission::where('id', $subscription->submission_id)->value('currency');
+
+        // Xendit rejects decimals in these currencies.
+        if (in_array(strtoupper($currency), ['IDR', 'VND'], true)) {
+            $price -= $price % 100;
+        }
+
+        return $price;
+    }
+
+    /**
+     * Keep the prices a plan is created with, so webhooks can recognise its charges.
+     */
+    public static function savePlanPrices($subscription)
+    {
+        (new Subscription())->updateMeta($subscription->id, 'xendit_plan_prices', [
+            self::getPrice($subscription),
+            self::getPrice($subscription, true)
+        ]);
+    }
+
+    /**
+     * The prices a subscription's plan was created with.
+     *
+     * Plans created up to version 1.0.7 have no saved prices. They ignored quantity, coupons and
+     * decimals, and their customers keep the price they were given.
+     *
+     * @return array [recurring price, price with signup fee]
+     */
+    public static function getPlanPrices($subscription)
+    {
+        $metas = (new Subscription())->getMetas($subscription->id);
+
+        if (!empty($metas->xendit_plan_prices)) {
+            return $metas->xendit_plan_prices;
+        }
+
+        $recurringPrice = $subscription->recurring_amount - $subscription->recurring_amount % 100;
+
+        return [$recurringPrice, $recurringPrice + $subscription->initial_amount - $subscription->initial_amount % 100];
+    }
+
+    /**
+     * Part of the order that its coupons take off, from 0 to 1.
+     */
+    private static function getDiscountRate($subscription)
+    {
+        $discountTotal = 0;
+        foreach ((new OrderItem())->getDiscountItems($subscription->submission_id) as $discountItem) {
+            $discountTotal += (int) $discountItem->line_total;
+        }
+
+        if ($discountTotal <= 0) {
+            return 0;
+        }
+
+        // validateSubscription() rejects one-time items, so the coupon was calculated on subscriptions only.
+        $orderTotal = 0;
+        foreach (Subscription::where('submission_id', $subscription->submission_id)->get() as $item) {
+            $orderTotal += ($item->recurring_amount - (int) $item->recurring_tax) * max((int) $item->quantity, 1) + $item->initial_amount;
+        }
+
+        return $orderTotal > 0 ? min($discountTotal / $orderTotal, 1) : 0;
     }
 
     public static function activatePlan($plan, $formId)
@@ -318,7 +408,7 @@ class XenditPlan
         }
 
         // Check amount (recurring amount only, not including initial)
-        $expectedAmount = (int)($subscription->recurring_amount / 100);
+        $expectedAmount = self::getPrice($subscription) / 100;
         if (isset($xenditPlan['amount']) && $xenditPlan['amount'] != $expectedAmount) {
             return false;
         }
