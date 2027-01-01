@@ -551,7 +551,7 @@ class IPN
                     'updated_at' => current_time('mysql')
                 ]);
 
-                $this->maybeCompleteSubscription($subscriptionModel->id, $submissionModel, $cycleNumber);
+                $this->maybeCompleteSubscription($subscriptionModel->id, $submissionModel, $cycleNumber, true);
 
                 // New Payment Made so we have to fire some events here
                 // also trigger submission paid event
@@ -593,7 +593,7 @@ class IPN
                 $this->noteRepeatedSignupFee($subscriptionModel, $vendorChargeId, $amount, $cycleNumber);
             }
 
-            $this->maybeCompleteSubscription($subscriptionModel->id, $submissionModel, $cycleNumber);
+            $this->maybeCompleteSubscription($subscriptionModel->id, $submissionModel, $cycleNumber, !$isRecorded);
 
             if (!$isRecorded) {
                 $transaction = $subscriptionTransaction->getTransaction($transactionId);
@@ -726,7 +726,11 @@ class IPN
             ]);
     }
 
-    private function maybeCompleteSubscription($subscriptionId, $submission, $cycleNumber)
+    /**
+     * A plan's inactivation can be recorded as a cancellation before its last cycle is listed as paid.
+     * A newly recorded last cycle proves the term ran out, so it completes a cancelled subscription too.
+     */
+    private function maybeCompleteSubscription($subscriptionId, $submission, $cycleNumber, $isNewCharge = false)
     {
         $subscriptionModel = new Subscription();
         $subscription = $subscriptionModel->getSubscription($subscriptionId);
@@ -739,7 +743,7 @@ class IPN
 
         // Conditional update, so a repeated last cycle cannot fire the completion events twice.
         $isCompleted = Subscription::where('id', $subscriptionId)
-            ->whereNotIn('status', self::FINAL_SUBSCRIPTION_STATUSES)
+            ->whereNotIn('status', $isNewCharge ? ['completed'] : self::FINAL_SUBSCRIPTION_STATUSES)
             ->update([
                 'status' => 'completed',
                 'updated_at' => current_time('mysql')
